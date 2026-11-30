@@ -1,0 +1,17 @@
+arn:aws:iam::483013340174:server-certificate/hetm-mid-t.neolane.net
+arn:aws:iam::483013340174:server-certificate/egide-neolane
+arn:aws:iam::483013340174:server-certificate/hetm-mid-t.neolane.netmigration
+arn:aws:iam::483013340174:server-certificate/handm-neolane-premigration
+arn:aws:iam::483013340174:server-certificate/neolane
+arn:aws:iam::483013340174:server-certificate/cloudfront/neolane_net
+arn:aws:iam::483013340174:server-certificate/cloudfront/neolane.net.2020
+arn:aws:iam::483013340174:server-certificate/cloudfront/STAR.neolane.net_2020-until-2022
+arn:aws:iam::483013340174:server-certificate/cloudfront/suha_star.neolane.net.cert
+arn:aws:iam::483013340174:server-certificate/star.neolane.net
+arn:aws:acm:eu-west-1:483013340174:certificate/a2156a1a-f581-4d54-b0a8-5740e9c4557c
+arn:aws:acm:us-east-1:483013340174:certificate/b24c4cd4-0348-49b9-b3b3-b40d88955391
+arn:aws:acm:eu-west-1:880203766522:certificate/d69d3291-e81e-4712-8cab-9a740b510373
+arn:aws:acm:us-west-2:880203766522:certificate/a3593f84-c13a-4739-a763-2de624042bed
+arn:aws:acm:us-west-2:880203766522:certificate/1c3cfb7f-1d17-43cc-8cad-b8229a20355e
+arn:aws:acm:ap-southeast-1:483013340174:certificate/bd926f9f-5cf9-4847-8cdb-2eb37a3497f0
+arn:aws:acm:us-west-2:483013340174:certificate/88a74291-b2f6-4f27-8bc3-15ec51f14ff6

@@ -1,0 +1,11 @@
+# AskSQL Agent — Python dependencies
+# Install: pip install -r requirements.txt --break-system-packages
+
+# PostgreSQL driver — direct RDS connection from local machine
+psycopg2-binary>=2.9.0
+
+# HTTP requests — Ollama API calls (already used by aci.py, vault.py, slack.py)
+requests>=2.28.0
+
+# Optional: load .env file for local credentials (cleaner than export commands)
+python-dotenv>=1.0.0
