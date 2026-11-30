@@ -1,0 +1,119 @@
+---
+# ============================================================================
+# CPGNCX-65325 — ROLLBACK: Restore Splunk config to pre-change state
+# ============================================================================
+# DAG-capable playbook — each step is tagged for independent execution.
+#
+# Tags:
+#   pre_checks → Capture current (updated) state before restoration
+#   restore    → Restore inputs.conf from CPGNCX-65325.bak
+#   validate   → Audit post-restoration file state and service health
+#   restart    → Restart Splunk service
+#   rollback   → Run all rollback steps at once (convenience tag)
+#
+# Usage from Airflow DAG:
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml --tags rollback
+#
+# Or step-by-step:
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml --tags pre_checks
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml --tags restore
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml --tags validate
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml --tags restart
+#
+# Standalone usage (runs everything):
+#   ansible-playbook -i inventory rollback_splunk_blacklist.yml
+# ============================================================================
+
+- name: "CPGNCX-65325 | Rollback Splunk blacklist config on ACC hosts"
+  hosts: all
+  become: yes
+  become_user: root
+
+  vars:
+    splunk_conf: "/opt/splunkforwarder/etc/system/local/inputs.conf"
+    splunk_backup: "/opt/splunkforwarder/etc/system/local/inputs.conf.CPGNCX-65325.bak"
+
+  tasks:
+    # ================================================================
+    # TAG: pre_checks / rollback
+    # ================================================================
+    - name: "Pre-checks | Consolidated Environment & Health Audit"
+      shell: |
+        echo '{"exists":' $([ -f "{{ splunk_backup }}" ] && echo "true" || echo "false") ', "status":"'$(systemctl is-active splunk.service)'", "memory":"'$(systemctl status splunk.service | grep Memory | xargs)'"}'
+      register: pre_audit_res
+      changed_when: false
+      tags:
+        - pre_checks
+        - rollback
+
+    - name: "Pre-checks | PRE-ROLLBACK Health Report"
+      debug:
+        msg: 
+          - "Backup Exists: {{ pre_audit_res.stdout | from_json | json_query('exists') }}"
+          - "Splunk Status: {{ pre_audit_res.stdout | from_json | json_query('status') }}"
+          - "Splunk Memory: {{ pre_audit_res.stdout | from_json | json_query('memory') }}"
+      tags:
+        - pre_checks
+        - rollback
+
+    - name: "Pre-checks | Fail if backup is missing"
+      fail:
+        msg: "Backup not found at {{ splunk_backup }}. Rollback cannot proceed."
+      when: not (pre_audit_res.stdout | from_json).exists
+      tags:
+        - pre_checks
+        - rollback
+
+    # ================================================================
+    # TAG: restore / rollback
+    # ================================================================
+    - name: "Restore | Revert inputs.conf from CPGNCX-65325 backup"
+      copy:
+        src: "{{ splunk_backup }}"
+        dest: "{{ splunk_conf }}"
+        remote_src: yes
+        mode: preserve   # Restores original permissions and timestamps
+      register: restore_res
+      tags:
+        - restore
+        - rollback
+
+
+    # ================================================================
+    # TAG: validate / rollback
+    # ================================================================
+    - name: "Validate | Consolidated Post-Rollback Audit"
+      shell: |
+        ls -l "{{ splunk_conf }}" | awk '{print "Owner: " $3 ":" $4 " | Perms: " $1}'
+        systemctl status splunk.service | grep -E 'Active|Memory'
+      register: post_audit_res
+      changed_when: false
+      tags:
+        - validate
+        - rollback
+
+    - name: "Validate | POST-ROLLBACK Audit Report"
+      debug:
+        msg: "{{ post_audit_res.stdout_lines }}"
+      tags:
+        - validate
+        - rollback
+
+    # ================================================================
+    # TAG: restart / rollback
+    # ================================================================
+    - name: "Restart | Restart Splunk service"
+      systemd:
+        name: splunk.service
+        state: restarted
+      tags:
+        - restart
+        - rollback
+
+    - name: "Done | Rollback completed"
+      debug:
+        msg: "Rollback complete on {{ inventory_hostname }} — Splunk reverted to pre-blacklist state."
+      tags:
+        - restart
+        - rollback
+

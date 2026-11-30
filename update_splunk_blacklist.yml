@@ -1,0 +1,262 @@
+---
+# ============================================================================
+# CPGNCX-65325 — Mass rollout of Splunk blacklist config on ACC hosts
+# ============================================================================
+# DAG-capable playbook — each step is tagged for independent execution.
+#
+# Tags:
+#   pre_checks → Validate Splunk service, inputs.conf presence, stanza coverage, and blacklist state
+#   backup     → Back up inputs.conf files before modification
+#   apply      → Insert blacklist under nl6/var monitor stanzas
+#   validate   → Ensure blacklist is correctly applied per stanza (strict validation)
+#   restart    → Restart Splunk service if changes were applied
+#
+# Airflow calls each step independently:
+#   ansible-playbook -i inventory update_splunk_blacklist.yml --tags pre_checks
+#   ansible-playbook -i inventory update_splunk_blacklist.yml --tags backup
+#   ansible-playbook -i inventory update_splunk_blacklist.yml --tags apply
+#   ansible-playbook -i inventory update_splunk_blacklist.yml --tags validate
+#   ansible-playbook -i inventory update_splunk_blacklist.yml --tags restart
+#
+# Rollback is in a separate file: rollback_splunk_blacklist.yml
+# ============================================================================
+
+- name: "CPGNCX-65325 | Splunk blacklist rollout on ACC hosts"
+  hosts: all
+  become: yes
+  become_user: root
+
+  vars:
+    splunk_path: "/opt/splunkforwarder"
+    splunk_conf: "/opt/splunkforwarder/etc/system/local/inputs.conf"
+    blacklist_line: "blacklist = (/tracking/|/res/|/upload/|/mta/|/redir/)"
+    # Pattern to match Neolane monitor stanzas exactly for nl6
+    stanza_pattern: '\[monitor:///usr/local/neolane/nl6/var/'
+
+
+  tasks:
+
+    # ================================================================
+    # TAG: pre_checks
+    # ================================================================
+    - name: "Pre-checks | Stat inputs.conf"
+      stat:
+        path: "{{ splunk_conf }}"
+      register: conf_file
+      tags: always
+
+    - name: "Pre-checks | Fail if inputs.conf is missing"
+      fail:
+        msg: "The file {{ splunk_conf }} was not found on this host. Rollout cannot proceed."
+      when: not conf_file.stat.exists
+      tags: pre_checks
+
+    - name: "Pre-checks | Check if Splunk service is running"
+      command: systemctl is-active splunk.service
+      register: splunk_running
+      changed_when: false
+      failed_when: splunk_running.rc != 0
+      tags: pre_checks
+
+    - name: "Pre-checks | Consolidated Environment Detection"
+      shell: |
+        # User
+        [[ $(id splunkfwd 2>/dev/null) ]] && user="splunkfwd" || user="splunk"
+        # Version
+        ver=$(ls /usr/local/neolane/nl* -d 2>/dev/null | awk -F'/' '{ print $5 }' | head -1)
+        # Output as JSON
+        printf '{"u":"%s","v":"%s"}\n' "$user" "$ver"
+      register: env_res
+      changed_when: false
+      when: conf_file.stat.exists
+      tags: always
+
+    - name: "Pre-checks | Initialize Facts"
+      set_fact:
+        splunk_user: "{{ (env_res.stdout | from_json).u }}"
+        nlversion_val: "{{ (env_res.stdout | from_json).v }}"
+        splunk_index: "{{ 'campaign_dev' if (ansible_hostname is match('.*(dev|sandbox|demo|training).*')) else ('campaign_stage' if (ansible_hostname is match('.*(stage|test|pre|uat|sit).*')) else 'campaign_prod') }}"
+      when: conf_file.stat.exists
+      tags: always
+
+    - name: "Pre-checks | PRE-CHANGE Health Check (Memory/Files)"
+      shell: "systemctl status splunk.service | grep -E 'Active|Memory'; find /usr/local/neolane/*/var -path '*/redir/url/*' -type f 2>/dev/null | wc -l"
+      register: health_pre
+      changed_when: false
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: pre_checks
+
+    - name: "Pre-checks | PRE-CHANGE Health Report"
+      debug:
+        msg: "{{ health_pre.stdout_lines }}"
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: pre_checks
+
+    - name: "Pre-checks | PRE-CHANGE File Ownership & Permissions"
+      debug:
+        msg: "File: {{ splunk_conf }} | Owner: {{ conf_file.stat.uid }}:{{ conf_file.stat.gid }} | Permissions: {{ conf_file.stat.mode }}"
+      when: conf_file.stat.exists
+      tags: pre_checks
+
+    # ================================================================
+    # TAG: backup
+    # ================================================================
+    - name: "Backup | Backup system/local/inputs.conf"
+      copy:
+        src: "{{ splunk_conf }}"
+        dest: "{{ splunk_conf }}.CPGNCX-65325.bak"
+        remote_src: yes
+        mode: preserve
+        force: no          # Do NOT overwrite original baseline if it exists
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: backup
+
+    # ================================================================
+    # TAG: apply
+    # ================================================================
+
+    # Step 1: Update existing ACC stanzas with the blacklist line
+    - name: "Apply | Add blacklist to existing ACC stanzas (Robust)"
+      shell: |
+        awk -v pat="{{ stanza_pattern }}" -v line="{{ blacklist_line }}" '
+          /^\[monitor:/ {
+            if (in_tgt && !has_blk) print line
+            in_tgt = ($0 ~ pat)
+            has_blk = 0
+          }
+          in_tgt && $0 ~ /^blacklist[[:space:]]*=/ { has_blk = 1 }
+          { print $0 }
+          END { if (in_tgt && !has_blk) print line }
+        ' "{{ splunk_conf }}" > /tmp/inputs.conf.awk_tmp
+        
+        if cmp -s "{{ splunk_conf }}" /tmp/inputs.conf.awk_tmp; then
+          rm -f /tmp/inputs.conf.awk_tmp
+          echo "no_change"
+        else
+          cat /tmp/inputs.conf.awk_tmp > "{{ splunk_conf }}"
+          rm -f /tmp/inputs.conf.awk_tmp
+          echo "changed"
+        fi
+      register: replace_res
+      changed_when: replace_res.stdout == "changed"
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: apply
+
+    # Step 2: Smart Merge - Append only the stanzas that are completely missing from the file
+    - name: "Apply | Render standard stanzas to temp file"
+      template:
+        src: "inputs.conf.j2"
+        dest: "/tmp/inputs.conf.std.tmp"
+      vars:
+        # Template uses nlversion.stdout, so we mock it
+        nlversion: { "stdout": "nl6" }
+      changed_when: false
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: apply
+
+    - name: "Apply | Append only missing stanzas from template"
+      shell: |
+        awk -v conf="{{ splunk_conf }}" -v marker="################CPGNCX-65325-->Applied Blacklist############" '
+          BEGIN {
+              # 1. Build an index of all existing monitor sections and check for marker (Jira ID)
+              has_marker = 0
+              while ((getline line < conf) > 0) {
+                  if (line ~ /CPGNCX-65325/) has_marker = 1
+                  if (line ~ /^\[monitor:/) {
+                      section=line;
+                      gsub(/[\[\]]/, "", section);
+                      exist[section] = 1
+                  }
+              }
+              close(conf)
+          }
+          # 2. Iterate through the rendered template sections
+          /^\[monitor:/ {
+              section=$0;
+              gsub(/[\[\]]/, "", section);
+              # Only print sections and their parameters if they dont exist in the config
+              in_missing = !(section in exist)
+              # If we find the first missing section, print the marker if it is missing
+              if (in_missing && !printed_marker && !has_marker) {
+                  print "\n" marker
+                  printed_marker = 1
+              }
+          }
+          in_missing { print }
+        ' /tmp/inputs.conf.std.tmp > /tmp/inputs.conf.to_append.tmp
+        
+        if [ -s /tmp/inputs.conf.to_append.tmp ]; then
+          cat /tmp/inputs.conf.to_append.tmp >> "{{ splunk_conf }}"
+          echo "appended"
+        fi
+        rm -f /tmp/inputs.conf.to_append.tmp
+      register: merge_res
+      changed_when: merge_res.stdout == "appended"
+      when: conf_file.stat.exists and (nlversion_val == 'nl6')
+      tags: apply
+
+
+    # ================================================================
+    # TAG: validate
+    # ================================================================
+    - name: "Validate | Robust Monitor Stanza Check"
+      shell: |
+        awk -v pat="{{ stanza_pattern }}" -v line="{{ blacklist_line }}" '
+          # 1. Look for relevant monitor stanza
+          $0 ~ pat { 
+            in_section = 1
+            has_blk = 0
+            cur_s = $0
+          }
+          # 2. End of any monitor stanza (including the next one)
+          /^\[monitor:/ && in_section && $0 !~ pat {
+            if (!has_blk) { print "ERROR: " cur_s " is missing its blacklist!"; exit 1 }
+            in_section = 0
+          }
+          # 3. Check for blacklist line within the target section
+          in_section && ($0 ~ "^blacklist[[:space:]]*=") {
+            if ($0 == line) { has_blk = 1; c++ }
+            else { print "ERROR: " cur_s " has WRONG blacklist: " $0; exit 1 }
+          }
+          # 4. Final check for the last found section
+          END { 
+            if (in_section && !has_blk) { print "ERROR: " cur_s " missing its blacklist!"; exit 1 }
+            if (c == 0) { print "ERROR: No ACC stanzas found!"; exit 1 }
+            print "Success: " c " stanzas validated." 
+          }
+        ' "{{ splunk_conf }}"
+      register: val_res
+      changed_when: false
+      when: nlversion_val == 'nl6'
+      tags: validate
+
+    - name: "Validate | Splunk btool verification"
+      shell: "/opt/splunkforwarder/bin/splunk btool inputs list --debug | grep -i blacklist"
+      register: btool_check
+      changed_when: false
+      when: nlversion_val == 'nl6'
+      tags: validate
+
+    - name: "Validate | POST-CHANGE File Ownership & Permissions"
+      stat:
+        path: "{{ splunk_conf }}"
+      register: conf_file_post
+      when: nlversion_val == 'nl6'
+      tags: validate
+
+    - name: "Validate | Report File Audit"
+      debug:
+        msg: "File: {{ splunk_conf }} | Owner: {{ conf_file_post.stat.uid }}:{{ conf_file_post.stat.gid }} | Permissions: {{ conf_file_post.stat.mode }}"
+      when: nlversion_val == 'nl6' and conf_file_post.stat.exists
+      tags: validate
+
+    # ================================================================
+    # TAG: restart
+    # ================================================================
+    - name: "Restart | Restart Splunk service"
+      systemd:
+        name: splunk.service
+        state: restarted
+      when: nlversion_val == 'nl6'
+      tags: restart
+
